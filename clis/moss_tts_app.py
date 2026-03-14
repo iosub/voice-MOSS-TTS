@@ -8,8 +8,19 @@ import orjson
 
 import gradio as gr
 import numpy as np
+import soundfile as sf
 import torch
+import torchaudio
 from transformers import AutoModel, AutoProcessor
+
+
+def _soundfile_load(path: str, *args, **kwargs):
+    audio_np, sample_rate = sf.read(path, always_2d=True, dtype="float32")
+    waveform = torch.from_numpy(audio_np).transpose(0, 1).contiguous()
+    return waveform, int(sample_rate)
+
+
+torchaudio.load = _soundfile_load
 
 # Disable the broken cuDNN SDPA backend
 torch.backends.cuda.enable_cudnn_sdp(False)
@@ -30,6 +41,28 @@ MODE_CONTINUE = "Continuation"
 MODE_CONTINUE_CLONE = "Continuation + Clone"
 ZH_TOKENS_PER_CHAR = 3.098411951313033
 EN_TOKENS_PER_CHAR = 0.8673376262755219
+LANGUAGE_CHOICES = [
+    ("Auto Detect", "auto"),
+    ("Chinese", "zh"),
+    ("English", "en"),
+    ("Spanish", "es"),
+    ("French", "fr"),
+    ("German", "de"),
+    ("Japanese", "ja"),
+    ("Italian", "it"),
+    ("Hungarian", "hu"),
+    ("Korean", "ko"),
+    ("Russian", "ru"),
+    ("Persian (Farsi)", "fa"),
+    ("Arabic", "ar"),
+    ("Polish", "pl"),
+    ("Portuguese", "pt"),
+    ("Czech", "cs"),
+    ("Danish", "da"),
+    ("Swedish", "sv"),
+    ("Greek", "el"),
+    ("Turkish", "tr"),
+]
 REFERENCE_AUDIO_DIR = Path(__file__).resolve().parent.parent / "assets" / "audio"
 EXAMPLE_TEXTS_JSONL_PATH = Path(__file__).resolve().parent.parent / "assets" / "text" / "moss_tts_example_texts.jsonl"
 
@@ -147,15 +180,19 @@ def supports_duration_control(mode_with_reference: str) -> bool:
     return mode_with_reference not in {MODE_CONTINUE, MODE_CONTINUE_CLONE}
 
 
-def estimate_duration_tokens(text: str) -> tuple[str, int, int, int]:
+def estimate_duration_tokens(text: str, language: str | None = None) -> tuple[str, int, int, int]:
     normalized = text or ""
     effective_len = max(len(normalized), 1)
-    language = detect_text_language(normalized)
-    factor = ZH_TOKENS_PER_CHAR if language == "zh" else EN_TOKENS_PER_CHAR
+    selected_language = (language or "auto").strip().lower()
+    if selected_language in {"", "auto"}:
+        resolved_language = detect_text_language(normalized)
+    else:
+        resolved_language = selected_language
+    factor = ZH_TOKENS_PER_CHAR if resolved_language == "zh" else EN_TOKENS_PER_CHAR
     default_tokens = max(1, int(effective_len * factor))
     min_tokens = max(1, int(default_tokens * 0.5))
     max_tokens = max(min_tokens, int(default_tokens * 1.5))
-    return language, default_tokens, min_tokens, max_tokens
+    return resolved_language, default_tokens, min_tokens, max_tokens
 
 
 def update_duration_controls(
@@ -163,6 +200,7 @@ def update_duration_controls(
     text: str,
     current_tokens: float | int | None,
     mode_with_reference: str,
+    language: str,
 ):
     if not supports_duration_control(mode_with_reference):
         return (
@@ -175,7 +213,7 @@ def update_duration_controls(
     if not enabled:
         return gr.update(visible=False), "Duration control is disabled.", checkbox_update
 
-    language, default_tokens, min_tokens, max_tokens = estimate_duration_tokens(text)
+    resolved_language, default_tokens, min_tokens, max_tokens = estimate_duration_tokens(text, language)
     # Slider is initialized with value=1 as a placeholder; treat it as "unset"
     # so first-time estimation uses the computed default instead of clamping to min.
     if current_tokens is None or int(current_tokens) == 1:
@@ -184,7 +222,8 @@ def update_duration_controls(
         slider_value = int(current_tokens)
         slider_value = max(min_tokens, min(max_tokens, slider_value))
 
-    language_label = "Chinese" if language == "zh" else "English"
+    language_label_map = {value: label for label, value in LANGUAGE_CHOICES}
+    language_label = language_label_map.get(resolved_language, resolved_language)
     hint = (
         f"Duration control enabled | detected language: {language_label} | "
         f"default={default_tokens}, range=[{min_tokens}, {max_tokens}]"
@@ -205,8 +244,10 @@ def update_duration_controls(
 def build_conversation(
     text: str,
     reference_audio: str | None,
+    reference_transcript: str | None,
     mode_with_reference: str,
     expected_tokens: int | None,
+    language: str,
     processor,
 ):
     text = (text or "").strip()
@@ -216,6 +257,11 @@ def build_conversation(
     user_kwargs = {"text": text}
     if expected_tokens is not None:
         user_kwargs["tokens"] = int(expected_tokens)
+    normalized_language = (language or "auto").strip().lower()
+    if normalized_language not in {"", "auto"}:
+        user_kwargs["language"] = normalized_language
+
+    reference_transcript = (reference_transcript or "").strip()
 
     if not reference_audio:
         conversations = [[processor.build_user_message(**user_kwargs)]]
@@ -228,6 +274,8 @@ def build_conversation(
         return conversations, "generation", MODE_CLONE
 
     if mode_with_reference == MODE_CONTINUE:
+        if reference_transcript:
+            user_kwargs["text"] = f"{reference_transcript}\n{text}".strip()
         conversations = [
             [
                 processor.build_user_message(**user_kwargs),
@@ -237,6 +285,8 @@ def build_conversation(
         return conversations, "continuation", MODE_CONTINUE
 
     continue_clone_kwargs = dict(user_kwargs)
+    if reference_transcript:
+        continue_clone_kwargs["text"] = f"{reference_transcript}\n{text}".strip()
     continue_clone_kwargs["reference"] = [reference_audio]
     conversations = [
         [
@@ -252,13 +302,14 @@ def render_mode_hint(reference_audio: str | None, mode_with_reference: str):
         return "Current mode: **Direct Generation** (no reference audio uploaded)"
     if mode_with_reference == MODE_CLONE:
         return "Current mode: **Clone** (speaker timbre will be cloned from the reference audio)"
-    return f"Current mode: **{mode_with_reference}**  \n> {CONTINUATION_NOTICE}"
+    return f"Current mode: **{mode_with_reference}**  \n> {CONTINUATION_NOTICE} You can provide the reference transcript below."
 
 
 def apply_example_selection(
     mode_with_reference: str,
     duration_control_enabled: bool,
     duration_tokens: int,
+    language: str,
     evt: gr.SelectData,
 ):
     if evt is None or evt.index is None:
@@ -278,6 +329,7 @@ def apply_example_selection(
         example_text,
         duration_tokens,
         mode_with_reference,
+        language,
     )
     return (
         audio_path,
@@ -292,9 +344,11 @@ def apply_example_selection(
 def run_inference(
     text: str,
     reference_audio: str | None,
+    reference_transcript: str | None,
     mode_with_reference: str,
     duration_control_enabled: bool,
     duration_tokens: int,
+    language: str,
     temperature: float,
     top_p: float,
     top_k: int,
@@ -315,8 +369,10 @@ def run_inference(
     conversations, mode, mode_name = build_conversation(
         text=text,
         reference_audio=reference_audio,
+        reference_transcript=reference_transcript,
         mode_with_reference=mode_with_reference,
         expected_tokens=expected_tokens,
+        language=language,
         processor=processor,
     )
 
@@ -429,6 +485,17 @@ def build_demo(args: argparse.Namespace):
                     label="Reference Audio (Optional)",
                     type="filepath",
                 )
+                reference_transcript = gr.Textbox(
+                    label="Reference Transcript (Optional)",
+                    lines=3,
+                    placeholder="Transcript of the reference audio. Recommended for continuation modes and useful for cross-lingual cloning.",
+                )
+                language = gr.Dropdown(
+                    choices=LANGUAGE_CHOICES,
+                    value="auto",
+                    label="Language",
+                    info="Set the target language explicitly when auto-detection gets it wrong.",
+                )
                 mode_with_reference = gr.Radio(
                     choices=[MODE_CLONE, MODE_CONTINUE, MODE_CONTINUE_CLONE],
                     value=MODE_CLONE,
@@ -455,21 +522,21 @@ def build_demo(args: argparse.Namespace):
                         minimum=0.1,
                         maximum=3.0,
                         step=0.05,
-                        value=1.7,
+                        value=1.0,
                         label="temperature",
                     )
                     top_p = gr.Slider(
                         minimum=0.1,
                         maximum=1.0,
                         step=0.01,
-                        value=0.8,
+                        value=0.85,
                         label="top_p",
                     )
                     top_k = gr.Slider(
                         minimum=1,
                         maximum=200,
                         step=1,
-                        value=25,
+                        value=40,
                         label="top_k",
                     )
                     repetition_penalty = gr.Slider(
@@ -515,22 +582,27 @@ def build_demo(args: argparse.Namespace):
         )
         duration_control_enabled.change(
             fn=update_duration_controls,
-            inputs=[duration_control_enabled, text, duration_tokens, mode_with_reference],
+            inputs=[duration_control_enabled, text, duration_tokens, mode_with_reference, language],
             outputs=[duration_tokens, duration_hint, duration_control_enabled],
         )
         text.change(
             fn=update_duration_controls,
-            inputs=[duration_control_enabled, text, duration_tokens, mode_with_reference],
+            inputs=[duration_control_enabled, text, duration_tokens, mode_with_reference, language],
             outputs=[duration_tokens, duration_hint, duration_control_enabled],
         )
         mode_with_reference.change(
             fn=update_duration_controls,
-            inputs=[duration_control_enabled, text, duration_tokens, mode_with_reference],
+            inputs=[duration_control_enabled, text, duration_tokens, mode_with_reference, language],
+            outputs=[duration_tokens, duration_hint, duration_control_enabled],
+        )
+        language.change(
+            fn=update_duration_controls,
+            inputs=[duration_control_enabled, text, duration_tokens, mode_with_reference, language],
             outputs=[duration_tokens, duration_hint, duration_control_enabled],
         )
         examples_table.select(
             fn=apply_example_selection,
-            inputs=[mode_with_reference, duration_control_enabled, duration_tokens],
+            inputs=[mode_with_reference, duration_control_enabled, duration_tokens, language],
             outputs=[
                 reference_audio,
                 text,
@@ -542,12 +614,14 @@ def build_demo(args: argparse.Namespace):
         )
 
         run_btn.click(
-            fn=lambda text, reference_audio, mode_with_reference, duration_control_enabled, duration_tokens, temperature, top_p, top_k, repetition_penalty, max_new_tokens: run_inference(
+            fn=lambda text, reference_audio, reference_transcript, language, mode_with_reference, duration_control_enabled, duration_tokens, temperature, top_p, top_k, repetition_penalty, max_new_tokens: run_inference(
                 text=text,
                 reference_audio=reference_audio,
+                reference_transcript=reference_transcript,
                 mode_with_reference=mode_with_reference,
                 duration_control_enabled=duration_control_enabled,
                 duration_tokens=duration_tokens,
+                language=language,
                 temperature=temperature,
                 top_p=top_p,
                 top_k=top_k,
@@ -560,6 +634,8 @@ def build_demo(args: argparse.Namespace):
             inputs=[
                 text,
                 reference_audio,
+                reference_transcript,
+                language,
                 mode_with_reference,
                 duration_control_enabled,
                 duration_tokens,
